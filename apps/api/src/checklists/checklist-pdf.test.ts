@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deflateSync, inflateSync } from 'node:zlib';
+import { deflateSync } from 'node:zlib';
+import PDFDocument from 'pdfkit';
 import { ChecklistPdfModel, checklistImageSize, formatChecklistDate, renderChecklistPdf } from './checklist-pdf';
 import { checklistRenderContextSchema } from './checklist-render-context';
 import { progressFor } from './checklist-policy';
@@ -189,7 +190,7 @@ test('aggregate decoded pixels count repeated rendered images, not only unique s
   assert.equal(loads, 1);
 });
 
-test('checklist PDF dates and times follow company formats and keep legacy defaults', async () => {
+test('checklist PDF dates and times follow company formats and keep legacy defaults', async (t) => {
   const sample = new Date('2026-10-15T03:05:00Z'); // 08:35 in Asia/Kolkata
   const noon = new Date('2026-10-15T06:35:00Z'); // 12:05 in Asia/Kolkata
   const afternoon = new Date('2026-10-15T09:05:00Z'); // 14:35 in Asia/Kolkata
@@ -364,97 +365,23 @@ test('checklist PDF dates and times follow company formats and keep legacy defau
   // Invalid dates still fail explicitly with ChecklistPdfError.
   assert.throws(() => formatChecklistDate(new Date('invalid'), { timeZone: 'Asia/Kolkata' }), /invalid date/);
 
-  // PDF rendering writes the formatted Scheduled and Saved strings into the document.
-  const extractPdfText = (pdf: Buffer) => {
-    const raw = pdf.toString('latin1');
-    const objects = new Map<string, { text: string; start: number }>();
-    for (const match of raw.matchAll(/(\d+\s+\d+)\s+obj\b([\s\S]*?)endobj/g))
-      objects.set(match[1]!, { text: match[2]!, start: match.index! + match[0].indexOf(match[2]!) });
-    const inflateStream = (entry: { text: string; start: number }) => {
-      const streamMatch = /stream\r?\n([\s\S]*?)\r?\nendstream/.exec(entry.text);
-      if (!streamMatch) return null;
-      const bodyStart = entry.start + streamMatch.index + streamMatch[0].indexOf(streamMatch[1]!);
-      try {
-        return inflateSync(pdf.subarray(bodyStart, bodyStart + streamMatch[1]!.length)).toString('latin1');
-      } catch {
-        return null;
-      }
-    };
-    const parseToUnicode = (stream: string) => {
-      const map = new Map<string, string>();
-      const utf16Hex = (hex: string) => {
-        const buf = Buffer.from(hex, 'hex');
-        let out = '';
-        for (let i = 0; i + 2 <= buf.length; i += 2) out += String.fromCharCode(buf.readUInt16BE(i));
-        return out;
-      };
-      for (const block of stream.matchAll(/beginbfchar\s*([\s\S]*?)\s*endbfchar/g)) {
-        for (const row of block[1]!.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g))
-          map.set(row[1]!.toUpperCase(), utf16Hex(row[2]!));
-      }
-      for (const block of stream.matchAll(/beginbfrange\s*([\s\S]*?)\s*endbfrange/g)) {
-        for (const row of block[1]!.matchAll(
-          /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([^\]]+)\])/g,
-        )) {
-          const from = parseInt(row[1]!, 16),
-            to = parseInt(row[2]!, 16);
-          if (row[3]) {
-            let code = parseInt(row[3], 16);
-            for (let cid = from; cid <= to; cid++, code++)
-              map.set(cid.toString(16).toUpperCase().padStart(row[1]!.length, '0'), String.fromCodePoint(code));
-          } else {
-            const values = [...row[4]!.matchAll(/<([0-9A-Fa-f]+)>/g)];
-            for (let cid = from, index = 0; cid <= to && index < values.length; cid++, index++)
-              map.set(cid.toString(16).toUpperCase().padStart(row[1]!.length, '0'), utf16Hex(values[index]![1]!));
-          }
-        }
-      }
-      return map;
-    };
-    // Map each font resource name (e.g. /F1) to its own ToUnicode CMap so regular/bold/Indic fonts never collide.
-    const fontMaps = new Map<string, Map<string, string>>();
-    for (const obj of objects.values()) {
-      for (const fontRef of obj.text.matchAll(/\/(F\d+)\s+(\d+\s+\d+)\s+R/g)) {
-        const fontObj = objects.get(fontRef[2]!);
-        const cmapRef = fontObj && /\/ToUnicode\s+(\d+\s+\d+)\s+R/.exec(fontObj.text);
-        const cmapObj = cmapRef && objects.get(cmapRef[1]!);
-        const cmapStream = cmapObj && inflateStream(cmapObj);
-        if (cmapStream) fontMaps.set(fontRef[1]!, parseToUnicode(cmapStream));
-      }
+  // PDF rendering prints the formatted Scheduled and Saved strings through PDFKit.
+  const printedText = async (data: ChecklistPdfModel) => {
+    const print = t.mock.method(PDFDocument.prototype, 'text');
+    try {
+      await renderChecklistPdf(data, async () => png(40, 20));
+      return print.mock.calls.map((call: { arguments: unknown[] }) => String(call.arguments[0])).join('\n');
+    } finally {
+      print.mock.restore();
     }
-    let activeFont = '';
-    let decoded = '';
-    for (const obj of objects.values()) {
-      for (const ref of obj.text.matchAll(/\/Contents\s+(\d+\s+\d+)\s+R/g)) {
-        const contentObj = objects.get(ref[1]!);
-        const content = contentObj && inflateStream(contentObj);
-        if (!content) continue;
-        // Join TJ arrays and Tj strings within each text operator so individual characters stay contiguous.
-        for (const token of content.matchAll(/\/(F\d+)\s+[\d.]+\s+Tf|<([0-9A-Fa-f]+)>/g)) {
-          if (token[1]) activeFont = token[1];
-          else if (token[2]) {
-            const map = fontMaps.get(activeFont);
-            if (!map) continue;
-            const hex = token[2].toUpperCase();
-            for (let i = 0; i + 4 <= hex.length; i += 4) decoded += map.get(hex.slice(i, i + 4)) ?? '';
-          }
-        }
-      }
-    }
-    return decoded;
   };
   const base = {
     ...fixture(),
     target: { ...fixture().target, scheduledAt: sample },
     submission: { ...fixture().submission, savedAt: afternoon },
   };
-  const legacyPdf = await renderChecklistPdf(base, async () => png(40, 20));
-  const usPdf = await renderChecklistPdf(
-    { ...base, company: { ...base.company, dateFormat: 'MDY', timeFormat: '12' } },
-    async () => png(40, 20),
-  );
-  const legacyText = extractPdfText(legacyPdf);
-  const usText = extractPdfText(usPdf);
+  const legacyText = await printedText(base);
+  const usText = await printedText({ ...base, company: { ...base.company, dateFormat: 'MDY', timeFormat: '12' } });
   assert.ok(legacyText.includes('Scheduled 15 Oct 2026'), `legacy PDF missing Scheduled date: ${legacyText}`);
   assert.ok(legacyText.includes('Saved 15 Oct 2026, 14:35'), `legacy PDF missing Saved date/time: ${legacyText}`);
   assert.ok(usText.includes('Scheduled Oct 15, 2026'), `US PDF missing Scheduled date: ${usText}`);
